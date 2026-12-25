@@ -154,10 +154,19 @@ function sourceRows(o) {
         archive.push(payload_json);
       }
       fail(archive.length, "No saved messages.");
+      let continuity;
+      for (let i = archive.length - 1; i >= 0; i--) {
+        const msg = JSON.parse(archive[i]);
+        if (msg.role !== "assistant") continue;
+        if (typeof msg.text === "string" && /^CAPTAIN-(BEFORE|AFTER)\b/.test(msg.text.trim()))
+          continuity = msg.text.trim().slice(0, 3200);
+        break;
+      }
       return {
         driver,
         id,
         model: t.modelSelection,
+        continuity,
         archive: Buffer.from(archive.join("\n") + "\n"),
         count: archive.length,
         stamp: t.updatedAt,
@@ -436,6 +445,7 @@ function report(m) {
     name: m.request.snapshot.profiles[i].name,
     provider: s.driver,
     messages: s.count,
+    continuity: s.continuity,
     model: s.model.model,
     projectFiles: m.project?.files ?? 0,
     projectBytes: m.project?.bytes ?? 0,
@@ -555,6 +565,7 @@ export function importTeam(o) {
         source === target ? 0 : updated.split(JSON.stringify(source).slice(1, -1)).length - 1,
       model: s.model,
       count: s.count,
+      baseline: s.continuity?.startsWith("CAPTAIN-BEFORE") ? s.continuity : undefined,
     });
     return { file, bytes };
   });

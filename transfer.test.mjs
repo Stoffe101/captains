@@ -359,3 +359,71 @@ test("project corruption, occupied directories, partial writes and late T3 use a
   assert.throws(() => stage.undo(), /protected/);
   assert.ok(fs.existsSync(b.receipt));
 });
+
+import { connect, desktopAction } from "./companion.mjs";
+import { exchange, seal, parseLink } from "./src/captains/transferWire.ts";
+test("paired local bridge, version gate, origin, replay, preview, confirm, undo", async (t) => {
+  const { a, b, base } = fixture(t);
+  const { server, link } = await connect(a, base);
+  t.after(() => server.close());
+  const url = "http://127.0.0.1:" + link.port + "/";
+  assert.throws(() => parseLink('{"port":1}'));
+  assert.equal(
+    (await fetch(url + "challenge", { headers: { origin: "https://other.invalid" } })).status,
+    403,
+  );
+  const challenge = await (
+    await fetch(url + "challenge", { headers: { origin: "t3code://app" } })
+  ).text();
+  const version = "0.1.17",
+    req = { version, action: "check", request: a.request };
+  const post = () =>
+    fetch(url + challenge, {
+      method: "POST",
+      headers: { "Content-Type": "application/octet-stream" },
+      body,
+    });
+  const body = await seal(link, "request:" + challenge, req);
+  assert.equal((await post()).status, 200);
+  assert.equal((await post()).status, 403);
+  await assert.rejects(exchange({ ...link, secret: "0".repeat(64) }, req), /interrupted/);
+  await assert.rejects(exchange(link, { ...req, version: "future" }), /0.1.17/);
+  assert.equal((await exchange(link, req)).rows.length, 2);
+  const { file } = await exchange(link, { ...req, action: "export", password: a.password });
+  assert.ok(fs.existsSync(file));
+  const act = desktopAction(b, base);
+  const { ticket } = act({
+    action: "preview",
+    version,
+    file,
+    password: b.password,
+    project: b.project,
+  });
+  assert.ok(!fs.existsSync(b.claude));
+  const { receipt, file: receiptFile } = act({
+    action: "stage",
+    version,
+    ticket,
+    password: b.password,
+  });
+  assert.ok(receipt.sessions.every((s) => s.verified));
+  assert.ok(fs.existsSync(receiptFile));
+  assert.throws(() => act({ action: "stage", version, ticket, password: b.password }), /expired/);
+  act({ action: "undo", version, ticket });
+  assert.ok(!fs.existsSync(receiptFile));
+  assert.throws(() => act({ action: "undo", version, ticket }), /unavailable/);
+});
+test("interview supplied by the last assistant reply appears in a verified receipt", (t) => {
+  const { a, b } = fixture(t);
+  exec(
+    a.db,
+    "UPDATE " +
+      schema +
+      "messages SET payload_json=json_object('role','assistant','text','CAPTAIN-BEFORE Ecology') WHERE message_id=244",
+  );
+  const { rows } = exportTeam({ ...a, checkOnly: true });
+  assert.equal(rows[0].continuity, "CAPTAIN-BEFORE Ecology");
+  exportTeam(a);
+  importTeam({ ...b, apply: true });
+  assert.equal(JSON.parse(fs.readFileSync(b.receipt)).sessions[1].baseline, rows[1].continuity);
+});
