@@ -132,7 +132,7 @@ export function Transfer({
       a.click();
       setTimeout(() => URL.revokeObjectURL(a.href), 30000);
       setNotice(
-        "Selection downloaded. Run Captain-Transfer.cmd → E on this PC. Only the encrypted .captains file goes to the other PC.",
+        "Selection downloaded. Run Captain-Transfer.cmd → E on this PC. Move the encrypted package and any matching .project companion together.",
       );
     } catch {
       setNotice("Select one local team with valid profiles and an available project.");
@@ -143,6 +143,14 @@ export function Transfer({
     lock(true);
     let attached = 0;
     try {
+      if (ticket) {
+        const link = parseLink(localStorage.getItem("captains:desktop-pair:1") ?? "");
+        const checked = await exchange(link, { version: "0.1.17", action: "verify", ticket });
+        if (
+          JSON.stringify(parseReceipt(JSON.stringify(checked.receipt))) !== JSON.stringify(receipt)
+        )
+          throw Error("Receipt changed since preview.");
+      }
       const lookup = () =>
         readThreadShells().filter((t) => t.environmentId === env && t.projectId === project.id);
       const ids = receipt.sessions.map((s) => "import:" + s.driver + ":" + s.id);
@@ -223,6 +231,7 @@ export function Transfer({
           const link = parseLink(localStorage.getItem("captains:desktop-pair:1") ?? "");
           await exchange(link, { version: "0.1.17", action: "finish", ticket });
         } catch {}
+        sessionStorage.removeItem("captains:pending");
         setTicket("");
       }
       setReceipt(null);
@@ -251,7 +260,7 @@ export function Transfer({
         <summary>Manual file transfer</summary>
         <p>
           Export an idle local team. Use Captain-Transfer.cmd on both PCs to encrypt and restore
-          sessions. Copy the project separately.
+          sessions. Include eligible files or copy the project separately.
         </p>
         <div className="cp-options">
           <Button type="button" disabled={!ready || busy} onClick={download}>

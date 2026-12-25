@@ -175,3 +175,128 @@ it("requires confirmation, maps only the matching imported thread and preserves 
   expect(attach.mock.calls[0]![0]).toBe(incoming);
   expect(finish.mock.calls[0]![0][JSON.stringify(["pc", "game", incoming.id])]).toBe("private");
 });
+import { resizeBoard, annotationText, imageUpload, type Board } from "./artboard";
+import * as wire from "./transferWire";
+it("preserves a mark's image position on a letterboxed ultrawide preview", () => {
+  const b: Board = {
+    blocks: initialLayout,
+    marks: [{ kind: "Pin", note: "glass", points: [{ x: 100, y: 160 }], color: "#ffcc33" }],
+    refs: [],
+    size: 0,
+    screen: { aspect: 16 / 9, name: "image", url: "test" },
+  };
+  const wide = resizeBoard(b, 2);
+  expect(wide.marks[0]!.points[0]).toEqual({ x: 265, y: 160 });
+  expect(annotationText(wide)).toContain("#1 Pin at 707,427 glass");
+  expect(resizeBoard(wide, 0).marks).toEqual(b.marks);
+  expect(parseDesign(designData(wide.blocks, 1290), 1290)).toEqual(wide.blocks);
+  expect(() => parseDesign(designData(wide.blocks, 1290))).toThrow();
+  expect(() => imageUpload("data:image/svg+xml;foo", "bad")).toThrow();
+  expect(imageUpload("data:image/jpeg;base64,AQ==", "ok").sizeBytes).toBe(1);
+});
+it("restores locally saved design versions and never assigns work on preview", async () => {
+  const run = vi.fn();
+  using screen = render(
+    <Design members={[c]} team="test2" busy={false} lock={() => {}} run={run} />,
+  );
+  await screen.button("Save version").click();
+  await screen.button("+ Object").click();
+  await screen.button("Restore").click();
+  expect(parseDesign(localStorage.getItem("captains:design:1:test2")!)).toHaveLength(4);
+  expect(run).not.toHaveBeenCalled();
+  localStorage.removeItem("captains:design:1:test2");
+});
+it("requires a matching verified stage before T3 import, supports reopening and undo", async () => {
+  const req = {
+    format: "captain-request-1",
+    root: "C:/old",
+    keys: ["p"],
+    snapshot: {
+      format: "captains-local-v1",
+      team: "old",
+      options: {
+        sort: "recent",
+        rows: "full",
+        captains: "list",
+        motion: true,
+        icons: true,
+        crews: false,
+        hiddenViews: [],
+      },
+      profiles: [
+        {
+          ...c,
+          environmentId: "old",
+          projectId: "old",
+          id: "old",
+          name: "Director",
+          notes: "private",
+          crew: [],
+        },
+      ],
+    },
+  };
+  const id = "de45a854-1d53-4d3e-baf8-628468729511";
+  const incoming = { ...t, id: "import:codex:" + id, group: null };
+  const receipt = {
+    format: "captain-receipt-1",
+    request: req,
+    target: "C:/Game",
+    projectId: "game",
+    sessions: [
+      {
+        driver: "codex",
+        id,
+        model: { instanceId: "codex", model: "gpt-6.3-astra" },
+        count: 12,
+        verified: true,
+      },
+    ],
+  };
+  const mock = vi.spyOn(wire, "exchange");
+  localStorage.setItem(
+    "captains:desktop-pair:1",
+    JSON.stringify({ port: 54321, secret: "a".repeat(64) }),
+  );
+  sessionStorage.setItem("captains:pending", "ticket");
+  const attach = vi.fn().mockResolvedValue(true),
+    finish = vi.fn(),
+    archiveUnused = vi.fn().mockResolvedValue(true);
+  db.rows = [];
+  db.import.mockClear().mockImplementation(async () => {
+    db.rows = [incoming];
+    return { _tag: "Success" };
+  });
+  try {
+    using screen = render(
+      <Transfer
+        members={[]}
+        busy={false}
+        lock={() => {}}
+        request={() => req as any}
+        attach={attach}
+        finish={finish}
+        archiveUnused={archiveUnused}
+      />,
+    );
+    mock.mockResolvedValueOnce({ receipt });
+    await screen.button("Reopen staged transfer").click();
+    const button = await vi.waitFor(() => screen.button("Import and link 1"));
+    mock.mockResolvedValueOnce({ receipt: { ...receipt, target: "C:/Other" } });
+    await button.click();
+    await vi.waitFor(() => expect(document.body.textContent).toContain("Receipt changed"));
+    expect(db.import).not.toHaveBeenCalled();
+    mock.mockResolvedValueOnce({ receipt }).mockResolvedValueOnce({});
+    await button.click();
+    await vi.waitFor(() => expect(finish).toHaveBeenCalledOnce());
+    expect(archiveUnused).not.toHaveBeenCalled();
+    await screen.button("Archive 1 unused imports").click();
+    expect(archiveUnused).toHaveBeenCalledWith(incoming);
+    expect(sessionStorage.getItem("captains:pending")).toBeNull();
+  } finally {
+    mock.mockRestore();
+    sessionStorage.removeItem("captains:pending");
+    localStorage.removeItem("captains:desktop-pair:1");
+    db.rows = [];
+  }
+});

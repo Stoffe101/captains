@@ -595,14 +595,18 @@ export function importTeam(o) {
       writeNew(o.receipt, Buffer.from(JSON.stringify(receipt)), created);
       if (o.onStage) {
         const records = created.map((f) => [f, digestFile(f)]);
+        function verify() {
+          for (const [file, hash] of records) {
+            checkedParent(file);
+            fail(digestFile(file) === hash, "Staged file changed. Operation refused.");
+          }
+        }
         o.onStage({
           receipt,
+          verify,
           undo() {
+            verify();
             dbRead(o.db, (db) => assertEmpty(db, dest.project_id, ids));
-            for (const [file, hash] of records) {
-              checkedParent(file);
-              fail(digestFile(file) === hash, "File changed. Undo refused.");
-            }
             for (const [file] of records.slice().reverse()) {
               fs.unlinkSync(file);
             }

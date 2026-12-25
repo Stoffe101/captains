@@ -409,6 +409,11 @@ test("paired local bridge, version gate, origin, replay, preview, confirm, undo"
   assert.ok(receipt.sessions.every((s) => s.verified));
   assert.ok(fs.existsSync(receiptFile));
   assert.throws(() => act({ action: "stage", version, ticket, password: b.password }), /expired/);
+  assert.deepEqual(act({ action: "verify", version, ticket }).receipt, receipt);
+  const old = fs.readFileSync(receiptFile);
+  fs.appendFileSync(receiptFile, " ");
+  assert.throws(() => act({ action: "verify", version, ticket }), /changed/);
+  fs.writeFileSync(receiptFile, old);
   act({ action: "undo", version, ticket });
   assert.ok(!fs.existsSync(receiptFile));
   assert.throws(() => act({ action: "undo", version, ticket }), /unavailable/);

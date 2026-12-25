@@ -64,11 +64,17 @@ export function desktopAction(home, output) {
       pending.delete(r.ticket);
       let stage;
       const rows = importTeam({ ...plan.opts, password, apply: true, onStage: (v) => (stage = v) });
-      staged.set(r.ticket, stage.undo);
+      staged.set(r.ticket, stage);
       return { rows, receipt: stage.receipt, file: plan.opts.receipt };
     }
+    if (action === "verify") {
+      const stage = staged.get(r.ticket);
+      if (!stage) throw Error("Restore session ended. Review the saved receipt.");
+      stage.verify();
+      return { receipt: stage.receipt };
+    }
     if (action === "undo") {
-      const undo = staged.get(r.ticket);
+      const undo = staged.get(r.ticket)?.undo;
       if (!undo) throw Error("Undo unavailable. Check your destination.");
       undo();
       staged.delete(r.ticket);

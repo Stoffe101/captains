@@ -63,6 +63,7 @@ export function MoveDesk({
     [interview, ask] = useState<"BEFORE" | "AFTER" | null>(null),
     [stamp, setStamp] = useState("");
   const input = useRef<HTMLInputElement>(null);
+  const pending = sessionStorage.getItem("captains:pending");
   const exporting = mode === "export";
   const signature = JSON.stringify([
     includeProject,
@@ -76,7 +77,7 @@ export function MoveDesk({
     repeat("");
     ask(null);
   }
-  async function doAction(action: "check" | "export" | "preview" | "stage" | "undo") {
+  async function doAction(action: "check" | "export" | "preview" | "stage" | "undo" | "verify") {
     if (!link || busy) return;
     lock(true);
     say("Working locally…");
@@ -86,7 +87,9 @@ export function MoveDesk({
           ? { request: request(), includeProject }
           : action === "preview"
             ? { file, project, returnCopy }
-            : { ticket: action === "undo" ? ticket : result.ticket };
+            : {
+                ticket: action === "verify" ? pending : action === "undo" ? ticket : result.ticket,
+              };
       const data = await exchange(link, { version: APP_VERSION, action, ...payload, password });
       report(data);
       if (action === "check") {
@@ -105,13 +108,20 @@ export function MoveDesk({
       if (action === "stage") {
         setPassword("");
         setTicket(result.ticket!);
+        sessionStorage.setItem("captains:pending", result.ticket!);
         say(
           "Staged. Check the destination below before linking. Recovery receipt saved to " +
             data.file,
         );
         onReceipt(data.receipt);
       }
+      if (action === "verify") {
+        setTicket(pending!);
+        onReceipt(data.receipt);
+        say("Rechecked the staged files.");
+      }
       if (action === "undo") {
+        sessionStorage.removeItem("captains:pending");
         reset();
         onReceipt(null);
         setTicket("");
@@ -188,6 +198,11 @@ export function MoveDesk({
     <div className="cp-stack">
       {!staged && (
         <>
+          {pending && (
+            <Button variant="outline" onClick={() => doAction("verify")}>
+              Reopen staged transfer
+            </Button>
+          )}
           <div className="cp-tabs">
             {(["export", "import"] as const).map((x) => (
               <button
@@ -398,6 +413,7 @@ export function MoveDesk({
           className="text-xs text-muted-foreground"
           onClick={() => {
             localStorage.removeItem(pairing);
+            sessionStorage.removeItem("captains:pending");
             pair(null);
             reset();
           }}
