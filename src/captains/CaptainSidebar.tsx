@@ -1036,6 +1036,7 @@ export function CaptainSidebar(props: CaptainSidebarProps) {
         select={arranged.setTeam}
         projectOf={props.projectOf}
         machineOf={machineOf}
+        archiveUnused={actions.archiveUnused}
         attach={actions.attachImported}
         promote={actions.promote}
       />

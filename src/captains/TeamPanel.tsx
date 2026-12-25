@@ -33,6 +33,7 @@ type Props = Pick<CaptainSidebarProps, "threads" | "projectOf"> & {
   team: string;
   select: (id: string) => void;
   machineOf: (id: Captain["thread"]["environmentId"]) => string | undefined;
+  archiveUnused: ReturnType<typeof useCaptainActions>["archiveUnused"];
   attach: ReturnType<typeof useCaptainActions>["attachImported"];
   promote: ReturnType<typeof useCaptainActions>["promote"];
 };
@@ -43,6 +44,7 @@ export function TeamPanel({
   select,
   projectOf,
   machineOf,
+  archiveUnused,
   attach,
   promote,
   run,
@@ -189,7 +191,7 @@ export function TeamPanel({
             if (!busy) setOpen(v);
           }}
         >
-          <DialogPopup className={tab === "Design" ? "sm:max-w-3xl" : "sm:max-w-lg"}>
+          <DialogPopup className={tab === "Design" ? "sm:max-w-5xl" : "sm:max-w-lg"}>
             <DialogHeader>
               <DialogTitle>{teams.get(team) ?? "All teams"}</DialogTitle>
               <DialogDescription>
@@ -240,7 +242,9 @@ export function TeamPanel({
               ) : (
                 <fieldset disabled={busy} className="grid gap-3">
                   <Transfer
+                    run={run}
                     members={members}
+                    archiveUnused={archiveUnused}
                     attach={attach}
                     busy={busy}
                     lock={setBusy}

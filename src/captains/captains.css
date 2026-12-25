@@ -329,3 +329,40 @@
     grid-template-columns: 1fr 1fr;
   }
 }
+.cp-health {
+  display: grid;
+  gap: 3px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--cp-line);
+  border-left: 3px solid var(--primary);
+}
+.cp-transfer input[type="password"] {
+  border: 1px solid var(--cp-line);
+  font: inherit;
+  padding: 8px 11px;
+  border-radius: 8px;
+  width: 100%;
+  background: var(--background);
+}
+.cp-transfer input[type="file"] {
+  display: block;
+  max-width: 100%;
+}
+.cp-transfer input::file-selector-button {
+  color: var(--primary-foreground);
+  background: var(--primary);
+  padding: 5px 10px;
+  border: none;
+  border-radius: 6px;
+  margin-right: 8px;
+}
+.cp-health strong {
+  color: #ebad4c;
+}
+.cp-transfer summary {
+  cursor: pointer;
+}
+.cp-transfer .cp-tabs {
+  grid-template-columns: 1fr 1fr;
+}

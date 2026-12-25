@@ -1,3 +1,6 @@
+import { MoveDesk, continuityKey } from "./MoveDesk";
+import { exchange, parseLink } from "./transferWire";
+import type { Runner } from "./TeamControls";
 import { useRef, useState } from "react";
 import { Download, Upload, ArrowRightLeft } from "lucide-react";
 import { createEnvironmentRpcCommand } from "@t3tools/client-runtime/state/runtime";
@@ -25,13 +28,24 @@ type Receipt = {
   request: Request;
   target: string;
   projectId: string;
-  sessions: { driver: string; id: string; model: ModelSelection; count: number }[];
+  sessions: {
+    driver: string;
+    id: string;
+    model: ModelSelection;
+    count: number;
+    verified?: boolean;
+    originalId?: string;
+    originalPathMentions?: number;
+    baseline?: string;
+  }[];
 };
 type Props = {
+  run?: Runner;
   members: readonly Captain[];
   request: () => Request;
   busy: boolean;
   lock: (b: boolean) => void;
+  archiveUnused?: ReturnType<typeof useCaptainActions>["archiveUnused"];
   attach: ReturnType<typeof useCaptainActions>["attachImported"];
   finish: (
     notes: Record<string, string>,
@@ -72,13 +86,24 @@ function parseReceipt(text: string) {
   r.request.snapshot = b;
   return r;
 }
-export function Transfer({ members, request, busy, lock, attach, finish }: Props) {
+export function Transfer({
+  archiveUnused,
+  run,
+  members,
+  request,
+  busy,
+  lock,
+  attach,
+  finish,
+}: Props) {
   const env = usePrimaryEnvironmentId(),
     projects = useProjects();
   const scan = useAtomCommand(rescan, { reportFailure: false });
   const importSessions = useAtomCommand(agentSessionImport, { reportFailure: false });
   const [receipt, setReceipt] = useState<Receipt | null>(null);
   const [notice, setNotice] = useState("");
+  const [fresh, record] = useState<Captain["thread"][]>([]);
+  const [ticket, setTicket] = useState("");
   const input = useRef<HTMLInputElement>(null);
   const ready =
     !!members.length &&
@@ -141,6 +166,7 @@ export function Transfer({ members, request, busy, lock, attach, finish }: Props
           throw Error(
             "T3 found a different set of sessions. Check the destination project and provider homes.",
           );
+        const startedEmpty = lookup().length === 0;
         const result = await importSessions({
           environmentId: env,
           input: { projectId: project.id, expectedWorkspaceRoot: project.workspaceRoot },
@@ -148,6 +174,10 @@ export function Transfer({ members, request, busy, lock, attach, finish }: Props
         if (result._tag !== "Success") throw Error("T3 could not import this project.");
         for (let i = 0; i < 60 && lookup().length < ids.length; i++)
           await new Promise((r) => setTimeout(r, 200));
+        if (startedEmpty && ticket)
+          record(
+            lookup().filter((t) => ids.includes(t.id) && !t.latestRun && !t.group && !t.archivedAt),
+          );
       }
       const rows = lookup();
       if (rows.some((t) => !ids.includes(t.id)))
@@ -180,7 +210,21 @@ export function Transfer({ members, request, busy, lock, attach, finish }: Props
         notes[identity(t)] = p.notes;
         attached++;
       }
+      for (const [i, t] of matches.entries()) {
+        const baseline = receipt.sessions[i]?.baseline;
+        if (typeof baseline === "string")
+          try {
+            localStorage.setItem(continuityKey(threadKeyOf(t)), baseline.slice(0, 3200));
+          } catch {}
+      }
       finish(notes, appearance, dest);
+      if (ticket) {
+        try {
+          const link = parseLink(localStorage.getItem("captains:desktop-pair:1") ?? "");
+          await exchange(link, { version: "0.1.17", action: "finish", ticket });
+        } catch {}
+        setTicket("");
+      }
       setReceipt(null);
       setNotice(
         "Linked " +
@@ -203,46 +247,72 @@ export function Transfer({ members, request, busy, lock, attach, finish }: Props
       <strong className="flex items-center gap-2">
         <ArrowRightLeft size={15} /> Move a team
       </strong>
-      <p>
-        Export an idle local team. Use Captain-Transfer.cmd on both PCs to encrypt and restore
-        sessions. Copy the project separately.
-      </p>
-      <div className="cp-options">
-        <Button type="button" disabled={!ready || busy} onClick={download}>
-          <Download size={15} />
-          Export team
-        </Button>
-        <Button type="button" variant="outline" onClick={() => input.current?.click()}>
-          <Upload size={15} />
-          Import team
-        </Button>
-      </div>
-      {!ready && (
-        <small>Export requires one local team with all Captains idle in the main checkout.</small>
-      )}
-      <small>
-        Import opens the local .captain-receipt produced by the helper. Keep both selection and
-        receipt private.
-      </small>
-      <input
-        hidden
-        ref={input}
-        type="file"
-        accept=".captain-receipt"
-        onChange={async (e) => {
-          const f = e.target.files?.[0];
-          e.target.value = "";
-          setReceipt(null);
+      <details hidden={!!ticket}>
+        <summary>Manual file transfer</summary>
+        <p>
+          Export an idle local team. Use Captain-Transfer.cmd on both PCs to encrypt and restore
+          sessions. Copy the project separately.
+        </p>
+        <div className="cp-options">
+          <Button type="button" disabled={!ready || busy} onClick={download}>
+            <Download size={15} />
+            Download selection
+          </Button>
+          <Button type="button" variant="outline" onClick={() => input.current?.click()}>
+            <Upload size={15} />
+            Open receipt
+          </Button>
+        </div>
+        {!ready && (
+          <small>Export requires one local team with all Captains idle in the main checkout.</small>
+        )}
+        <small>
+          Import opens the local .captain-receipt produced by the helper. Keep both selection and
+          receipt private.
+        </small>
+        <input
+          hidden
+          ref={input}
+          type="file"
+          accept=".captain-receipt"
+          onChange={async (e) => {
+            const f = e.target.files?.[0];
+            e.target.value = "";
+            setReceipt(null);
+            setNotice("");
+            if (!f) return;
+            try {
+              if (f.size > 8000000) throw Error();
+              setReceipt(parseReceipt(await f.text()));
+            } catch {
+              setNotice("Invalid receipt. Run the helper on the destination PC first.");
+            }
+          }}
+        />
+      </details>
+      <MoveDesk
+        members={members}
+        run={run}
+        ready={ready}
+        busy={busy}
+        lock={lock}
+        request={request}
+        destinations={projects
+          .filter((p) => p.environmentId === env && !p.isScratch)
+          .map((p) => ({ name: p.title, path: p.workspaceRoot }))}
+        onReceipt={(v) => {
           setNotice("");
-          if (!f) return;
-          try {
-            if (f.size > 8000000) throw Error();
-            setReceipt(parseReceipt(await f.text()));
-          } catch {
-            setNotice("Invalid receipt. Run the helper on the destination PC first.");
-          }
+          setReceipt(v ? parseReceipt(JSON.stringify(v)) : null);
         }}
+        staged={!!receipt}
+        ticket={ticket}
+        setTicket={setTicket}
       />
+      {!ready && !receipt && (
+        <small>
+          For export, choose one local team with all Captains idle in the main checkout.
+        </small>
+      )}
       {receipt && (
         <div className="grid gap-2">
           <b>{receipt.target}</b>
@@ -251,6 +321,17 @@ export function Transfer({ members, request, busy, lock, attach, finish }: Props
               {receipt.request.snapshot.profiles[i]?.name}
               <small className="block">
                 {s.model.model} · {s.count} archived messages
+                {s.verified && (
+                  <span className="block">
+                    Conversation verified ·{" "}
+                    {s.originalId === s.id ? "original session" : "return copy"}
+                  </span>
+                )}
+                {!!s.originalPathMentions && (
+                  <span className="block">
+                    Prior path still mentioned in history · {s.originalPathMentions}
+                  </span>
+                )}
               </small>
             </div>
           ))}
@@ -263,11 +344,43 @@ export function Transfer({ members, request, busy, lock, attach, finish }: Props
             <Button type="button" disabled={!project || busy} onClick={restore}>
               Import and link {receipt.sessions.length}
             </Button>
-            <Button type="button" variant="outline" onClick={() => setReceipt(null)}>
-              Cancel
-            </Button>
+            {!ticket && (
+              <Button type="button" variant="outline" onClick={() => setReceipt(null)}>
+                Cancel
+              </Button>
+            )}
           </div>
         </div>
+      )}
+      {fresh.length > 0 && archiveUnused && (
+        <details>
+          <summary>Undo new T3 imports</summary>
+          <p>
+            Archive only these newly created, unused threads. The project and native sessions stay
+            on disk. Threads with work are protected.
+          </p>
+          <p>{fresh.map((t) => t.title).join(" · ")}</p>
+          <Button
+            variant="outline"
+            disabled={busy}
+            onClick={async () => {
+              lock(true);
+              let n = 0;
+              try {
+                for (const t of fresh) {
+                  if (!(await archiveUnused(t))) break;
+                  n++;
+                }
+              } finally {
+                record(fresh.slice(n));
+                setNotice("Archived " + n + " new threads. Check the destination before retrying.");
+                lock(false);
+              }
+            }}
+          >
+            Archive {fresh.length} unused imports
+          </Button>
+        </details>
       )}
       {notice && <p role="status">{notice}</p>}
     </div>

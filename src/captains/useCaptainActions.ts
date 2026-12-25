@@ -6,6 +6,7 @@ import {
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
 import type {
+  UploadChatImageAttachment,
   EnvironmentId,
   ModelSelection,
   ProjectId,
@@ -59,6 +60,7 @@ const membersOf = (groupId: string) =>
 
 export function useCaptainActions() {
   const m = useMessages();
+  const archiveImport = useOrchestrationCommand(threadEnvironment.archive, QUIET);
   const setGroup = useOrchestrationCommand(threadEnvironment.setGroup, QUIET);
   const setAutoSettle = useOrchestrationCommand(threadEnvironment.setAutoSettle, QUIET);
   const updateMetadata = useOrchestrationCommand(threadEnvironment.updateMetadata, QUIET);
@@ -407,11 +409,14 @@ export function useCaptainActions() {
     action: Action,
     text: string,
     selection?: ModelSelection,
+    attachments: UploadChatImageAttachment[] = [],
+    requireIdle = false,
   ) {
     const t = readThreadShells().find(
       (row) => row.environmentId === old.environmentId && row.id === old.id,
     );
-    if (!t || !unchanged(t, old) || !eligible(t, action)) return false;
+    if (!t || !unchanged(t, old) || !eligible(t, action) || (requireIdle && !eligible(t, "model")))
+      return false;
     const environmentId = t.environmentId,
       threadId = t.id;
     if (action === "interrupt") {
@@ -435,7 +440,7 @@ export function useCaptainActions() {
         environmentId,
         input: {
           threadId,
-          message: { messageId: newMessageId(), role: "user", text, attachments: [] },
+          message: { messageId: newMessageId(), role: "user", text, attachments },
           modelSelection: t.modelSelection,
           runtimeMode: t.runtimeMode,
           interactionMode: t.interactionMode,
@@ -496,6 +501,34 @@ export function useCaptainActions() {
 
   return {
     attachImported,
+    async archiveUnused(old: Thread) {
+      const t = readThreadShells().find(
+        (x) => x.environmentId === old.environmentId && x.id === old.id,
+      );
+      if (
+        !t ||
+        !t.id.startsWith("import:") ||
+        t.projectId !== old.projectId ||
+        t.createdAt !== old.createdAt ||
+        t.archivedAt ||
+        t.deletedAt ||
+        !isOwnRow(t) ||
+        t.worktreePath ||
+        t.latestRun ||
+        t.runtime?.activeRunId ||
+        t.pendingBackgroundTasks?.length ||
+        t.runningSubagentCount ||
+        t.remoteWorking ||
+        t.workflowRun ||
+        t.handoff ||
+        (t.group && t.group.id !== ("captain-" + t.id.replace(/[^a-zA-Z0-9_-]/g, "-")).slice(0, 64))
+      )
+        return false;
+      return landed(
+        "Could not archive new import",
+        await archiveImport({ environmentId: t.environmentId, input: { threadId: t.id } }),
+      );
+    },
     sendTeamAction,
     create,
     edit,
