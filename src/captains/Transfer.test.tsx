@@ -20,9 +20,9 @@ function render(node: ReactNode) {
     },
   };
 }
-import { Design } from "./Design";
+import { Design } from "./Design.tsx";
 import { Transfer } from "./Transfer";
-import { initialLayout, designData, parseDesign } from "./design";
+import { initialLayout, designData, parseDesign } from "./design.ts";
 import type { Captain } from "./captains.logic";
 import type { ComponentProps } from "react";
 import { initial } from "./studioLogic";

@@ -7,22 +7,22 @@ export const initialLayout: Block[] = [
 ];
 export const bound = (n: number, min: number, max: number) =>
   Math.max(min, Math.min(max, Math.round(n / 10) * 10));
-export function constrain(b: Block): Block {
-  const w = bound(b.w, 70, 960),
+export function constrain(b: Block, width = 960): Block {
+  const w = bound(b.w, 70, width),
     h = bound(b.h, 50, 540);
-  return { ...b, w, h, x: bound(b.x, 0, 960 - w), y: bound(b.y, 0, 540 - h) };
+  return { ...b, w, h, x: bound(b.x, 0, width - w), y: bound(b.y, 0, 540 - h) };
 }
-export function designData(blocks: Block[]) {
-  return JSON.stringify({ format: "captain-design-1", width: 960, height: 540, blocks });
+export function designData(blocks: Block[], width = 960) {
+  return JSON.stringify({ format: "captain-design-1", width, height: 540, blocks });
 }
-export function parseDesign(text: string): Block[] {
+export function parseDesign(text: string, width = 960): Block[] {
   if (text.length > 40000) throw Error();
   const input =
     text.match(/```(?:json)?\s*([^\x60]*?"captain-design-1"[^\x60]*?)```/i)?.[1] ?? text;
   const d = JSON.parse(input);
   if (
     d.format !== "captain-design-1" ||
-    d.width !== 960 ||
+    d.width !== width ||
     d.height !== 540 ||
     !Array.isArray(d.blocks) ||
     d.blocks.length > 40
@@ -37,6 +37,6 @@ export function parseDesign(text: string): Block[] {
       ![x, y, w, h].every(Number.isFinite)
     )
       throw Error();
-    return constrain({ label, color, x, y, w, h });
+    return constrain({ label, color, x, y, w, h }, width);
   });
 }

@@ -1,4 +1,4 @@
-import { Design } from "./Design";
+import { Design } from "./Design.tsx";
 import { Transfer } from "./Transfer";
 import { Download, Upload, Settings2, SquarePen } from "lucide-react";
 import { TeamSettings } from "./TeamSettings";
