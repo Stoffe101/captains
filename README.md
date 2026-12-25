@@ -1,6 +1,8 @@
 # Captains
 
-[Captain Transfer and interactive layouts · preview guide](TRANSFER.md)
+[Captain Transfer and Interactive Design · Windows preview](TRANSFER.md)
+
+Use this branch on both PCs. Run Connect-Transfer.cmd while moving teams and pair each PC in Backup. Keep your pairing file private. The installer does not start the companion. Stay on this preview branch for testing and avoid the main-branch Update action.
 
 Permanent agents that live at the top of your T3 Code sidebar. Each one has a job, a face, and its own crew of threads.
 
@@ -17,7 +19,7 @@ You don't fork the app. T3 Code has a menu item, **View → Use Custom Frontend�
 Use a short checkout path for Windows. The installer uses your signed-in account. Review the code first because T3 grants frontends desktop access. Git and Node 24+ with npm are required. The optional `-Bootstrap` switch uses WinGet to install missing Git and Node. No theme files or T3 settings are written by this installer.
 
 ```powershell
-git clone https://github.com/Stoffe101/captains.git
+git clone --branch captain-transfer-lab https://github.com/Stoffe101/captains.git
 Set-Location captains
 .\Install-Captains.ps1 -Action Stage
 # Once the build is ready, close T3 before activation.
@@ -103,7 +105,7 @@ Windows installation is unverified. In a compatible build environment use the ex
 version shown in About T3 Code, for example:
 
 ```sh
-git clone https://github.com/Stoffe101/captains.git
+git clone --branch captain-transfer-lab https://github.com/Stoffe101/captains.git
 cd captains
 node --test promotion.test.mjs  # Node 24, mocked T3 commands
 bash install.sh 0.1.17          # example only, replace with your installed version
