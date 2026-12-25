@@ -188,7 +188,7 @@ function run(action, version) {
     if (!matches(pending)) {
       execFileSync(
         process.execPath,
-        ["--test", "promotion.test.mjs", "features.test.mjs"],
+        ["--test", "promotion.test.mjs", "features.test.mjs", "transfer.test.mjs"],
         { cwd: repo, stdio: "inherit" },
       );
       const scratch = mkdtempSync(join(root, "stage-"));

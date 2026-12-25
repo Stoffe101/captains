@@ -1036,6 +1036,7 @@ export function CaptainSidebar(props: CaptainSidebarProps) {
         select={arranged.setTeam}
         projectOf={props.projectOf}
         machineOf={machineOf}
+        attach={actions.attachImported}
         promote={actions.promote}
       />
       <div {...{ [DROP.tiles]: tilesAreRows ? "rows" : "grid" }}>

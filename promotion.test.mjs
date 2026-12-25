@@ -66,3 +66,31 @@ test('failed grouping prevents later operations',async()=>{
   assert.equal(ok,false);
   assert.deepEqual(events.map(e=>e[0]),['group']);
 });
+
+const attachBody = extract(logic,'const MAX_GROUP_NAME','const isOpen =') +
+  extract(hook,'async function attachImported','\n  return {\n    attachImported,') + 'return attachImported;';
+const imported = { ...original, id:'import:codex:abc', providerInstanceId:'codex', projectId:'game' };
+async function link(change) {
+  const events=[];
+  const log = name => (...args) => {events.push([name,...args]); return true};
+  const deps = {
+    readThreadShells:()=>[{...imported,...change}],isListedThreadLineage:()=>true,
+    regroup:log('group'),setPinned:log('pin'),setAutoSettle:log('settle'),
+    updateMetadata: log('title'), changeModel:log('model'),landed:(_,result)=>result,
+    startTurn:log('turn')
+  };
+  const attach=Function(...Object.keys(deps),attachBody)(...Object.values(deps));
+  const ok=await attach(imported,{name:'Director',role:'Gameplay',look:{name:'star'},tile:true},{instanceId:'codex',model:'test'});
+  return {ok,events};
+}
+test('linking rebinds the imported ID only, restores the model and never sends work',async()=>{
+  const {events,ok}=await link({});
+  assert.equal(ok,true);
+  assert.deepEqual(events.map(e=>e[0]),['model','title','group','pin','settle']);
+  assert.equal(events[2][1][0].group.id,'captain-import-codex-abc');
+});
+test('refuse a stale, occupied or mismatched import target before any setting change',async()=>{
+  for(const change of [{latestRun:{}},{runtime:{activeRunId:'test'}},{id:'lead'},{projectId:'other'},{group:{id:'another'}},{worktreePath:'elsewhere'},{providerInstanceId:'other'}]){
+    assert.deepEqual(await link(change),{ok:false,events:[]});
+  }
+});

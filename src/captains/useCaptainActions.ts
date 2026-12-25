@@ -450,7 +450,52 @@ export function useCaptainActions() {
     );
   }
 
+  // Only fresh sessions created by the native importer. Never touch crew or start a turn.
+  async function attachImported(old: Thread, traits: NamedTraits, model: ModelSelection) {
+    const t = readThreadShells().find(
+      (x) => x.id === old.id && x.environmentId === old.environmentId,
+    );
+    if (
+      !t ||
+      !t.id.startsWith("import:" + model.instanceId + ":") ||
+      t.projectId !== old.projectId ||
+      !isOwnRow(t) ||
+      t.latestRun ||
+      t.runtime?.activeRunId ||
+      t.worktreePath ||
+      t.providerInstanceId !== model.instanceId
+    )
+      return false;
+    const group = captainGroup(t.id, traits);
+    if (t.group && (t.group.id !== group.id || t.group.name !== group.name)) return false;
+    const environmentId = t.environmentId,
+      threadId = t.id;
+    if (
+      !landed(
+        "Could not restore model",
+        await changeModel({ environmentId, input: { threadId, modelSelection: model } }),
+      )
+    )
+      return false;
+    if (
+      !landed(
+        "Could not restore title",
+        await updateMetadata({ environmentId, input: { threadId, title: traits.name } }),
+      )
+    )
+      return false;
+    if (!t.group && !(await regroup([{ thread: t, group }]))) return false;
+    return (
+      (await setPinned(t, traits.tile)) &&
+      landed(
+        "Could not protect from auto-settle",
+        await setAutoSettle({ environmentId, input: { threadId, enabled: false } }),
+      )
+    );
+  }
+
   return {
+    attachImported,
     sendTeamAction,
     create,
     edit,
