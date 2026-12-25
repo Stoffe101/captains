@@ -77,6 +77,20 @@ function sourceRows(o){
 // Rewrite only structural working directory fields, never previous messages or commands.
 function transcript(bytes,{driver,id},source,target){
  let started=false,hasUser=false,hasReply=false,found=false;
+ // Codex replays the last settings event over the session header on resume.
+ function remap(settings){
+  if(!settings)return;
+  if(settings.cwd){
+   fail(same(settings.cwd,source),'Codex changed workspace. Transfer a single checkout only.');
+   settings.cwd=target;
+  }
+  if(Array.isArray(settings.runtime_workspace_roots)){
+   settings.runtime_workspace_roots=settings.runtime_workspace_roots.map(root=>{
+    fail(same(root,source),'Multiple Codex workspace roots are unsupported.');
+    return target;
+   });
+  }
+ }
  const out=bytes.toString('utf8').split('\n').map(line=>{
   if(!line.trim())return line;
   const r=JSON.parse(line);
@@ -88,7 +102,11 @@ function transcript(bytes,{driver,id},source,target){
   }else{
    if(r.type==='session_meta'){
     fail(!found && r.payload.id===id && same(r.payload.cwd,source) && !r.payload.forked_from_id,'Wrong Codex session, folder or dependent fork.');
-    found=started=true;r.payload.cwd=target;return JSON.stringify(r)
+    found=started=true;remap(r.payload);return JSON.stringify(r)
+   }
+   if(r.type==='event_msg' && r.payload?.type==='thread_settings_applied'){
+    fail(!r.payload.thread_id||r.payload.thread_id===id,'Foreign Codex settings event.');
+    remap(r.payload.thread_settings);return JSON.stringify(r)
    }
    if(r.type==='response_item' && r.payload?.type==='message'){
     if(r.payload.role==='user')hasUser=true;
