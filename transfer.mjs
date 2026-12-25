@@ -1,0 +1,262 @@
+// Local companion. No network, provider calls, or SQLite writes.
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import {DatabaseSync} from 'node:sqlite';
+import {fileURLToPath} from 'node:url';
+import {createCipheriv,createDecipheriv,randomBytes,scryptSync,createHash} from 'node:crypto';
+import {gzipSync,gunzipSync,zstdDecompressSync} from 'node:zlib';
+
+const magic=Buffer.from('CAPTEAM1'), MB=1024**2, maxEntry=192*MB, maxTotal=1024*MB;
+const idPattern=/^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i;
+const fail=(ok,msg)=>{if(!ok) throw Error(msg)};
+const sha=b=>createHash('sha256').update(b).digest('hex');
+const same=(a,b)=>typeof a==='string' && typeof b==='string' && path.relative(a,b)==='';
+const prefix='orchestration_v2_projection_';
+function dbRead(file,f){
+ const db=new DatabaseSync(file,{readOnly:true,enableDoubleQuotedStringLiterals:false});
+ try{db.exec('PRAGMA query_only=ON; BEGIN');return f(db)}finally{db.close()}
+}
+function read(file,max=maxEntry){
+ const s=fs.lstatSync(file);
+ fail(s.isFile() && s.size<=max,'Expected a regular file within the transfer size limit.');
+ const b=fs.readFileSync(file);
+ fail(b.length===s.size && s.mtimeMs===fs.statSync(file).mtimeMs,'File changed while reading. Pause and export again.');
+ return b;
+}
+function files(root,depth=0){
+ if(!fs.existsSync(root)) return [];
+ fail(!fs.lstatSync(root).isSymbolicLink(),'Linked provider directories are unsupported.');
+ return fs.readdirSync(root,{withFileTypes:true}).flatMap(e=>{
+  const p=path.join(root,e.name);
+  if(e.isSymbolicLink())throw Error('Linked provider paths are unsupported.');
+  return e.isFile()?[p]:e.isDirectory()&&depth?files(p,depth-1):[];
+ });
+}
+function candidates({claude,codex}){
+ return {
+  claudeAgent:files(path.join(claude,'projects'),1),
+  codex: ['sessions','archived_sessions'].flatMap(d=>files(path.join(codex,d),3))
+ };
+}
+function matches(list,driver,id){
+ return list[driver].filter(f=>driver==='claudeAgent'?path.basename(f).toLowerCase()===id.toLowerCase()+'.jsonl':
+ new RegExp('-'+id+'(?:_[0-9a-f-]{36})?\\.jsonl(?:\\.zst)?$','i').test(f));
+}
+function validate(request){
+ const {snapshot,keys,root}=request;
+ fail(request.format==='captain-request-1' && snapshot?.format==='captains-local-v1' && path.isAbsolute(root) &&
+  snapshot.profiles?.length>=1 && snapshot.profiles.length<=20 && keys?.length===snapshot.profiles.length,'Invalid team selection.');
+ const ids=new Set();
+ for(const p of snapshot.profiles){
+  fail(p.id && !ids.has(p.id) && JSON.stringify([p.environmentId,p.projectId])===snapshot.team,'Mixed projects or duplicate thread.');
+  ids.add(p.id);
+ }
+}
+function sourceRows(o){
+ const {request}=o;validate(request);
+ return dbRead(o.db,db=>request.snapshot.profiles.map(p=>{
+ const row=db.prepare('SELECT t.payload_json AS thread,n.payload_json AS provider,p.workspace_root FROM '+prefix+'threads t JOIN '+prefix+'provider_threads n ON n.provider_thread_id=t.active_provider_thread_id AND n.thread_id=t.thread_id JOIN projection_projects p ON p.project_id=t.project_id WHERE t.thread_id=? AND t.project_id=? AND t.deleted_at IS NULL AND t.archived_at IS NULL AND p.deleted_at IS NULL').get(p.id,p.projectId);
+ fail(row && same(row.workspace_root,request.root),'Wrong database, missing provider, or wrong project.');
+ const t=JSON.parse(row.thread),n=JSON.parse(row.provider);
+ const driver=n.driver,id=n.nativeThreadRef?.nativeId;
+ fail(t.group?.id===('captain-'+p.id.replace(/[^a-zA-Z0-9_-]/g,'-')).slice(0,64) && !t.worktreePath && !t.lineage?.parentThreadId,'Expected a root-checkout Captain.');
+ fail(['claudeAgent','codex'].includes(driver) && n.providerInstanceId===driver && idPattern.test(id) && n.nativeThreadRef.strength==='strong','Unsupported provider or missing native ID.');
+ const run=db.prepare('SELECT status FROM '+prefix+'runs WHERE thread_id=? ORDER BY ordinal DESC LIMIT 1').get(p.id);
+ fail(['completed','interrupted'].includes(run?.status) && !n.pendingBackgroundTasks?.length,'Finish or safely pause all selected Captains first.');
+ const messages=db.prepare('SELECT payload_json FROM '+prefix+'messages WHERE thread_id=? ORDER BY created_at,message_id').iterate(p.id);
+ const archive=[];let size=0;
+ for(const {payload_json} of messages){
+  size+=Buffer.byteLength(payload_json)+1;fail(size<maxEntry,'Chat archive too large.');
+  archive.push(payload_json);
+ }
+ fail(archive.length,'No saved messages.');
+ return {driver,id,model:t.modelSelection,archive:Buffer.from(archive.join('\n')+'\n'),count:archive.length,stamp:t.updatedAt};
+ }));
+}
+// Rewrite only structural working directory fields, never previous messages or commands.
+function transcript(bytes,{driver,id},source,target){
+ let started=false,hasUser=false,hasReply=false,found=false;
+ const out=bytes.toString('utf8').split('\n').map(line=>{
+  if(!line.trim())return line;
+  const r=JSON.parse(line);
+  if(driver==='claudeAgent'){
+   if(r.sessionId===id)found=true;
+   if(r.type==='user')hasUser=true;
+   if(r.type==='assistant')hasReply=true;
+   if(r.cwd && same(r.cwd,source)){started=true;r.cwd=target;return JSON.stringify(r)}
+  }else{
+   if(r.type==='session_meta'){
+    fail(!found && r.payload.id===id && same(r.payload.cwd,source) && !r.payload.forked_from_id,'Wrong Codex session, folder or dependent fork.');
+    found=started=true;r.payload.cwd=target;return JSON.stringify(r)
+   }
+   if(r.type==='response_item' && r.payload?.type==='message'){
+    if(r.payload.role==='user')hasUser=true;
+    if(r.payload.role==='assistant')hasReply=true;
+   }
+   if(r.type==='turn_context' && same(r.payload?.cwd,source)){r.payload.cwd=target;return JSON.stringify(r)}
+  }
+  return line;
+ });
+ fail(found && started && hasUser && hasReply,'Incomplete session or project path mismatch.');
+ return same(source,target)?bytes:Buffer.from(out.join('\n'));
+}
+// Each archive has a fresh key. Authenticate the whole index and all compressed entries before parsing.
+function key(password,salt){
+ fail(typeof password==='string' && password.length>=12,'Use at least 12 characters.');
+ return scryptSync(password,salt,32,{N:65536,r:8,p:1,maxmem:128*MB});
+}
+function pack(password,manifest,entries){
+ const index=Buffer.from(JSON.stringify(manifest)),size=Buffer.alloc(4);
+ fail(index.length<4*MB,'Metadata too large.');size.writeUInt32BE(index.length);
+ const salt=randomBytes(16),iv=randomBytes(12);
+ const c=createCipheriv('aes-256-gcm',key(password,salt),iv);
+ c.setAAD(magic);
+ return Buffer.concat([magic,salt,iv,...[size,index,...entries].map(b=>c.update(b)),c.final(),c.getAuthTag()]);
+}
+function unpack(file,password){
+ const b=read(file,512*MB);
+ fail(b.length>56 && b.subarray(0,8).equals(magic),'Unsupported transfer file.');
+ const d=createDecipheriv('aes-256-gcm',key(password,b.subarray(8,24)),b.subarray(24,36));
+ d.setAAD(magic);d.setAuthTag(b.subarray(-16));
+ let plain;
+ try{plain=Buffer.concat([d.update(b.subarray(36,-16)),d.final()])}catch{throw Error('Wrong passphrase or damaged transfer file.')}
+ const n=plain.readUInt32BE();fail(n<4*MB,'Invalid index.');
+ const m=JSON.parse(plain.subarray(4,n+4));validate(m.request);
+ let offset=n+4,total=0;
+ fail(m.sessions.length===m.request.snapshot.profiles.length && new Set(m.sessions.map(s=>s.id)).size===m.sessions.length,'Session count mismatch.');
+ for(const s of m.sessions)fail(['claudeAgent','codex'].includes(s.driver)&&idPattern.test(s.id),'Invalid provider.');
+ const entries=m.parts.map(part=>{
+  fail(Number.isSafeInteger(part.bytes)&&part.bytes>0&&part.size>0&&part.size<=maxEntry&&(total+=part.size)<=maxTotal,'Invalid entry.');
+  const chunk=plain.subarray(offset,offset+=part.bytes);
+  return ()=>{
+   const data=gunzipSync(chunk,{maxOutputLength:part.size});
+   fail(data.length===part.size && sha(data)===part.hash,'Entry integrity failure.');return data
+  };
+ });
+ fail(offset===plain.length,'Unexpected data.');
+ return {m,entries};
+}
+function writeNew(file,data,created){
+ const fd=fs.openSync(file,'wx',0o600);
+ created.push(file);
+ try{fs.writeFileSync(fd,data);fs.fsyncSync(fd)}finally{fs.closeSync(fd)}
+ fail(sha(read(file,512*MB))===sha(data),'File verification failed.');
+}
+function transaction(work){
+ const created=[];
+ try{return work(created)}catch(error){
+  for(const file of created.reverse())try{fs.unlinkSync(file)}catch{}
+  throw error
+ }
+}
+export function exportTeam(o){
+ const rows=sourceRows(o),list=candidates(o),parts=[],entries=[],sessions=[],sources=[];
+ let total=0;
+ function add(bytes){
+  fail(bytes.length>0&&bytes.length<=maxEntry&&(total+=bytes.length)<=maxTotal,'Transfer too large.');
+  const data=gzipSync(bytes,{level:3});
+  entries.push(data);parts.push({hash:sha(bytes),bytes:data.length,size:bytes.length});return parts.length-1
+ }
+ const attachments=path.join(path.dirname(o.db),'attachments');
+ const names=files(attachments).map(p=>path.basename(p));
+ for(const {archive,...s} of rows){
+  const paths=matches(list,s.driver,s.id);
+  fail(paths.length===1,'Missing or ambiguous native session for '+s.id);
+  const raw=read(paths[0]);sources.push([paths[0],sha(raw)]);
+  const b=paths[0].endsWith('.zst')?zstdDecompressSync(raw,{maxOutputLength:maxEntry}):raw;
+  transcript(b,s,o.request.root,o.request.root);
+  const assets={};
+  for(const line of archive.toString().trimEnd().split('\n')){
+   for(const a of JSON.parse(line).attachments??[]){
+    fail(/^[\w-]{1,160}$/.test(a.id),'Invalid attachment identifier.');
+    const name=names.find(f=>f.startsWith(a.id+'.') && /^[\w-]+\.[a-z0-9]{1,10}$/i.test(f));
+    if(!name){assets[a.id]=null;continue}
+    if(!Object.hasOwn(assets,name))assets[name]=add(read(path.join(attachments,name)));
+   }
+  }
+  sessions.push({...s,assets,archive:add(archive),native:add(b)});
+ }
+ fail(new Set(sessions.map(s=>s.id)).size===rows.length,'Two Captains share a session.');
+ const current=sourceRows(o);
+ fail(current.every((s,i)=>s.stamp===rows[i].stamp && s.id===rows[i].id && s.archive.equals(rows[i].archive)) && sources.every(([f,h])=>sha(read(f))===h),'Team changed. Export again when idle.');
+ const manifest={request:o.request,sessions,parts,created:new Date().toISOString()};
+ const bytes=pack(o.password,manifest,entries);
+ fail(bytes.length<=512*MB,'Compressed package exceeds 512 MiB.');
+ return transaction(created=>{
+  writeNew(o.file,bytes,created);
+  const check=unpack(o.file,o.password);for(const get of check.entries)get();
+  return report(manifest)
+ })
+}
+function report(m){
+ return m.sessions.map((s,i)=>({name:m.request.snapshot.profiles[i].name,provider:s.driver,messages:s.count,missingAttachments:Object.values(s.assets).filter(x=>x===null).length}))
+}
+function checkedParent(file){
+ for(let f=path.dirname(file);path.dirname(f)!==f;f=path.dirname(f)){
+  if(fs.existsSync(f))fail(!fs.lstatSync(f).isSymbolicLink(),'Linked destination folders are unsupported.');
+ }
+}
+export function importTeam(o){
+ const {m,entries}=unpack(o.file,o.password);
+ const target=fs.realpathSync(o.project);
+ fail(fs.statSync(target).isDirectory() && target.length<=200,'Choose a local project path up to 200 characters.');
+ const dest=dbRead(o.db,db=>{
+  const projects=db.prepare('SELECT project_id,workspace_root FROM projection_projects WHERE deleted_at IS NULL').all().filter(p=>same(p.workspace_root,target));
+  fail(projects.length===1,'Add the destination folder as a new T3 project first.');
+  const project=projects[0];
+  fail(!db.prepare('SELECT 1 FROM '+prefix+'threads WHERE project_id=?').get(project.project_id),'Use a new empty T3 project. Existing threads are protected.');
+  for(const s of m.sessions)fail(!db.prepare('SELECT 1 FROM '+prefix+"provider_threads WHERE json_extract(payload_json,'$.nativeThreadRef.nativeId')=?").get(s.id),'Native session is already bound in T3.');
+  return project;
+ });
+ const list=candidates(o),now=new Date().toISOString().slice(0,19);
+ const receipt={format:'captain-receipt-1',request:m.request,target:dest.workspace_root,projectId:dest.project_id,sessions:[]};
+ const plans=m.sessions.map(s=>{
+  fail(!matches(list,s.driver,s.id).length,'Existing session protected. No overwrite.');
+  const file=s.driver==='claudeAgent'?path.join(o.claude,'projects',target.replace(/[^a-z0-9]/gi,'-'),s.id+'.jsonl'):
+   path.join(o.codex,'sessions',...now.slice(0,10).split('-'),'rollout-'+now.replaceAll(':','-')+'-'+s.id+'.jsonl');
+  checkedParent(file);
+  const bytes=()=>transcript(entries[s.native](),s,m.request.root,dest.workspace_root);
+  bytes();entries[s.archive]();
+  receipt.sessions.push({driver:s.driver,id:s.id,model:s.model,count:s.count});
+  return {file,bytes};
+ });
+ for(const get of entries)get();
+ fail(!fs.existsSync(o.receipt),'Choose a new receipt filename.');
+ if(o.apply)transaction(created=>{
+  for(const plan of plans){
+   fs.mkdirSync(path.dirname(plan.file),{recursive:true,mode:0o700});
+   writeNew(plan.file,plan.bytes(),created);
+  }
+  writeNew(o.receipt,Buffer.from(JSON.stringify(receipt)),created);
+ });
+ return report(m);
+}
+export function extractHistory(o){
+ const {m,entries}=unpack(o.file,o.password);
+ fs.mkdirSync(o.folder,{mode:0o700});
+ return transaction(created=>m.sessions.map((s,i)=>{
+  const base=path.join(o.folder,String(i+1));
+  writeNew(base+'-messages.jsonl',entries[s.archive](),created);
+  for(const [name,index] of Object.entries(s.assets)){
+   if(index===null)continue;
+   fail(/^[\w-]+\.[a-z0-9]{1,10}$/i.test(name),'Invalid attachment.');
+   writeNew(base+'-'+name+'.bin',entries[index](),created);
+  }
+  return report(m)[i]
+ }))
+}
+if(process.argv[1] && fileURLToPath(import.meta.url)===path.resolve(process.argv[1])){
+ try{
+  const args=JSON.parse(fs.readFileSync(0,'utf8').replace(/^\uFEFF/,''));
+  const opts={...args,db:path.join(process.env.T3CODE_HOME || path.join(os.homedir(),'.t3'),'userdata','statev2.sqlite'),
+   claude:process.env.CLAUDE_CONFIG_DIR||path.join(os.homedir(),'.claude'),codex:process.env.CODEX_HOME||path.join(os.homedir(),'.codex')};
+  let out;
+  if(args.action==='export'){
+   opts.request=JSON.parse(read(args.selection,3*MB));out=exportTeam(opts)
+  }else if(args.action==='history')out=extractHistory(opts);
+  else if(args.action==='import')out=importTeam(opts);
+  else throw Error('Unknown action.');
+  console.log(JSON.stringify(out))
+ }catch(err){console.error(err.message);process.exitCode=1}
+}
