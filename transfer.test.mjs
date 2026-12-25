@@ -7,7 +7,7 @@ import { join } from "node:path";
 import fs from "node:fs";
 import { exportTeam, importTeam, extractHistory } from "./transfer.mjs";
 const schema = "orchestration_v2_projection_";
-function fixture(t) {
+function fixture(t, count = 2) {
   const base = fs.mkdtempSync(join(tmpdir(), "captains-lab-"));
   t.after(() => fs.rmSync(base, { recursive: true, force: true }));
   const file = join(base, "transfer.captains"),
@@ -47,18 +47,20 @@ function fixture(t) {
   };
   const a = home("a"),
     b = home("b"),
-    ids = [randomUUID(), randomUUID()],
+    ids = Array.from({ length: count }, () => randomUUID()),
     paths = [];
   const db = new DatabaseSync(a.db);
   const request = {
     format: "captain-request-1",
     root: a.project,
-    keys: ["1", "2"],
+    keys: ids.map((_, i) => String(i + 1)),
     snapshot: { format: "captains-local-v1", team: '["laptop","a"]', profiles: [] },
   };
   fs.mkdirSync(join(base, "a", "attachments"));
   fs.writeFileSync(join(base, "a", "attachments", "marker.png"), "my screenshot");
-  for (const [i, driver] of ["claudeAgent", "codex"].entries()) {
+  for (let i = 0; i < count; i++) {
+    const isCodex = i % 2 === 1,
+      driver = isCodex ? "codex" : "claudeAgent";
     const id = ids[i],
       tid = "captain:" + i;
     request.snapshot.profiles.push({
@@ -67,7 +69,7 @@ function fixture(t) {
       id: tid,
       name: "Tester " + i,
     });
-    const modelSelection = { instanceId: driver, model: i ? "astra" : "opus" };
+    const modelSelection = { instanceId: driver, model: isCodex ? "astra" : "opus" };
     db.prepare("INSERT INTO " + schema + "threads VALUES (?,?,?,?,NULL,NULL)").run(
       tid,
       "a",
@@ -91,12 +93,12 @@ function fixture(t) {
         n,
         JSON.stringify({ text: "saved " + n, attachments: n ? [] : [{ id: "marker" }] }),
       );
-    const root = i
+    const root = isCodex
       ? join(a.codex, "sessions", "2026", "12", "25")
       : join(a.claude, "projects", "old");
     fs.mkdirSync(root, { recursive: true });
-    const native = join(root, (i ? "rollout-2026-12-25T10-10-10-" : "") + id + ".jsonl");
-    const lines = i
+    const native = join(root, (isCodex ? "rollout-2026-12-25T10-10-10-" : "") + id + ".jsonl");
+    const lines = isCodex
       ? [
           {
             type: "session_meta",
@@ -115,7 +117,7 @@ function fixture(t) {
     for (const role of ["user", "assistant"]) {
       const message = { role, type: "message", content: "PRIVATE" + role + " " + a.project };
       lines.push(
-        i
+        isCodex
           ? {
               type: "response_item",
               payload: {
@@ -431,4 +433,50 @@ test("interview supplied by the last assistant reply appears in a verified recei
   exportTeam(a);
   importTeam({ ...b, apply: true });
   assert.equal(JSON.parse(fs.readFileSync(b.receipt)).sessions[1].baseline, rows[1].continuity);
+});
+test("five idle Captains move through two independent paired endpoints with 1,225 messages", async (t) => {
+  const { a, b, base, paths, ids } = fixture(t, 5);
+  const version = "0.1.17",
+    password = a.password,
+    req = { version, request: a.request, includeProject: true };
+  const source = await connect(a, base);
+  t.after(() => source.server.close());
+  const target = await connect(b, base);
+  t.after(() => target.server.close());
+  const original = paths.map((p) => fs.readFileSync(p));
+  fs.writeFileSync(join(a.project, "Terrarium.meta"), "asset ID");
+  exec(a.db, "UPDATE " + schema + "runs SET status='running' WHERE thread_id='captain:4'");
+  await assert.rejects(exchange(source.link, { ...req, action: "check" }), /pause/);
+  exec(a.db, "UPDATE " + schema + "runs SET status='completed'");
+  const pre = await exchange(source.link, { ...req, action: "check" });
+  assert.equal(pre.rows.length, 5);
+  assert.equal(pre.project.files, 1);
+  const { file } = await exchange(source.link, { ...req, password, action: "export" });
+  const { ticket, rows } = await exchange(target.link, {
+    version,
+    file,
+    password,
+    project: b.project,
+    action: "preview",
+  });
+  assert.equal(
+    rows.reduce((n, r) => n + r.messages, 0),
+    1225,
+  );
+  const { receipt } = await exchange(target.link, { version, ticket, password, action: "stage" });
+  assert.deepEqual(
+    receipt.sessions.map((s) => s.id),
+    ids,
+  );
+  assert.deepEqual(
+    (await exchange(target.link, { version, ticket, action: "verify" })).receipt,
+    receipt,
+  );
+  assert.equal(fs.readFileSync(join(b.project, "Terrarium.meta"), "utf8"), "asset ID");
+  await exchange(target.link, { version, ticket, action: "undo" });
+  assert.deepEqual(fs.readdirSync(b.project), []);
+  assert.deepEqual(
+    paths.map((p) => fs.readFileSync(p)),
+    original,
+  );
 });
