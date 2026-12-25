@@ -1,4 +1,6 @@
 // Local companion. No network, provider calls, or SQLite writes.
+import { projectInfo, packProject, restoreProject, digestFile } from "./project.mjs";
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
@@ -124,7 +126,17 @@ function sourceRows(o) {
         )
         .get(p.id);
       fail(
-        ["completed", "interrupted"].includes(run?.status) && !n.pendingBackgroundTasks?.length,
+        ["completed", "interrupted"].includes(run?.status) &&
+          !n.pendingBackgroundTasks?.length &&
+          !db
+            .prepare(
+              "SELECT 1 FROM " +
+                prefix +
+                "runs WHERE thread_id=? AND status IN ('queued','running','starting','preparing','waiting')",
+            )
+            .get(p.id) &&
+          t.modelSelection?.instanceId === driver &&
+          !!t.modelSelection?.model,
         "Finish or safely pause all selected Captains first.",
       );
       const messages = db
@@ -154,7 +166,7 @@ function sourceRows(o) {
   );
 }
 // Rewrite only structural working directory fields, never previous messages or commands.
-function transcript(bytes, { driver, id }, source, target) {
+function transcript(bytes, { driver, id }, source, target, nextId = id) {
   let started = false,
     hasUser = false,
     hasReply = false,
@@ -180,7 +192,11 @@ function transcript(bytes, { driver, id }, source, target) {
       if (!line.trim()) return line;
       const r = JSON.parse(line);
       if (driver === "claudeAgent") {
-        if (r.sessionId === id) found = true;
+        const rewrite = r.sessionId === id && nextId !== id;
+        if (r.sessionId === id) {
+          found = true;
+          r.sessionId = nextId;
+        }
         if (r.type === "user") hasUser = true;
         if (r.type === "assistant") hasReply = true;
         if (r.cwd && same(r.cwd, source)) {
@@ -188,6 +204,7 @@ function transcript(bytes, { driver, id }, source, target) {
           r.cwd = target;
           return JSON.stringify(r);
         }
+        if (rewrite) return JSON.stringify(r);
       } else {
         if (r.type === "session_meta") {
           fail(
@@ -199,11 +216,13 @@ function transcript(bytes, { driver, id }, source, target) {
             "Wrong Codex session, folder or dependent fork.",
           );
           found = started = true;
+          r.payload.id = nextId;
           remap(r.payload);
           return JSON.stringify(r);
         }
         if (r.type === "event_msg" && r.payload?.type === "thread_settings_applied") {
           fail(!r.payload.thread_id || r.payload.thread_id === id, "Foreign Codex settings event.");
+          if (r.payload.thread_id) r.payload.thread_id = nextId;
           remap(r.payload.thread_settings);
           return JSON.stringify(r);
         }
@@ -219,7 +238,7 @@ function transcript(bytes, { driver, id }, source, target) {
       return line;
     });
   fail(found && started && hasUser && hasReply, "Incomplete session or project path mismatch.");
-  return same(source, target) ? bytes : Buffer.from(out.join("\n"));
+  return same(source, target) && id === nextId ? bytes : Buffer.from(out.join("\n"));
 }
 // Each archive has a fresh key. Authenticate the whole index and all compressed entries before parsing.
 function key(password, salt) {
@@ -301,13 +320,23 @@ function writeNew(file, data, created) {
 }
 function transaction(work) {
   const created = [];
+  created.dirs = [];
   try {
     return work(created);
   } catch (error) {
+    const failed = [];
     for (const file of created.reverse())
       try {
         fs.unlinkSync(file);
+      } catch {
+        failed.push(file);
+      }
+    for (const dir of created.dirs.reverse()) {
+      try {
+        fs.rmdirSync(dir);
       } catch {}
+    }
+    if (failed.length) throw Error("Rollback incomplete. Review " + failed.join(", "));
     throw error;
   }
 }
@@ -368,21 +397,37 @@ export function exportTeam(o) {
     sessions.push({ ...s, assets, archive: add(archive), native: add(b) });
   }
   fail(new Set(sessions.map((s) => s.id)).size === rows.length, "Two Captains share a session.");
-  const current = sourceRows(o);
-  fail(
-    current.every(
-      (s, i) =>
-        s.stamp === rows[i].stamp && s.id === rows[i].id && s.archive.equals(rows[i].archive),
-    ) && sources.every(([f, h]) => sha(read(f)) === h),
-    "Team changed. Export again when idle.",
-  );
-  const manifest = { request: o.request, sessions, parts, created: new Date().toISOString() };
-  const bytes = pack(o.password, manifest, entries);
-  fail(bytes.length <= 512 * MB, "Compressed package exceeds 512 MiB.");
+  if (o.checkOnly)
+    return {
+      rows: report({ request: o.request, sessions }),
+      project: o.includeProject ? projectInfo(o.request.root) : null,
+    };
   return transaction((created) => {
+    const project = o.includeProject
+      ? packProject(o.request.root, o.file + ".project", created)
+      : undefined;
+    const current = sourceRows(o);
+    fail(
+      current.every(
+        (s, i) =>
+          s.stamp === rows[i].stamp && s.id === rows[i].id && s.archive.equals(rows[i].archive),
+      ) && sources.every(([f, h]) => sha(read(f)) === h),
+      "Team changed. Export again when idle.",
+    );
+    const manifest = {
+      version: 2,
+      project,
+      request: o.request,
+      sessions,
+      parts,
+      created: new Date().toISOString(),
+    };
+    const bytes = pack(o.password, manifest, entries);
+    fail(bytes.length <= 512 * MB, "Compressed package exceeds 512 MiB.");
     writeNew(o.file, bytes, created);
     const check = unpack(o.file, o.password);
     for (const get of check.entries) get();
+    if (project) restoreProject(project, o.file + ".project");
     return report(manifest);
   });
 }
@@ -391,6 +436,9 @@ function report(m) {
     name: m.request.snapshot.profiles[i].name,
     provider: s.driver,
     messages: s.count,
+    model: s.model.model,
+    projectFiles: m.project?.files ?? 0,
+    projectBytes: m.project?.bytes ?? 0,
     captainNote: s.note !== undefined,
     missingAttachments: Object.values(s.assets).filter((x) => x === null).length,
   }));
@@ -401,9 +449,46 @@ function checkedParent(file) {
       fail(!fs.lstatSync(f).isSymbolicLink(), "Linked destination folders are unsupported.");
   }
 }
+function moved(value, from, to) {
+  if (!value || from === to) return value;
+  // Only literal absolute project prefixes. Preserve suffixes and lookalike folders.
+  let text = value;
+  for (const [a, b] of [
+    [from, to],
+    [from.replaceAll("\\", "/"), to.replaceAll("\\", "/")],
+  ]) {
+    const parts = text.split(a);
+    text = parts.shift();
+    for (const p of parts) text += (!p || /^[\\/\s"'`),;\]]/.test(p) ? b : a) + p;
+    if (!from.includes("\\")) break;
+  }
+  return text;
+}
+function assertEmpty(db, projectId, ids) {
+  fail(
+    !db.prepare("SELECT 1 FROM " + prefix + "threads WHERE project_id=?").get(projectId),
+    "Use a new empty T3 project. Existing threads are protected.",
+  );
+  for (const id of ids)
+    fail(
+      !db
+        .prepare(
+          "SELECT 1 FROM " +
+            prefix +
+            "provider_threads WHERE lower(json_extract(payload_json,'$.nativeThreadRef.nativeId'))=lower(?)",
+        )
+        .get(id),
+      "Native session is already bound in T3.",
+    );
+}
 export function importTeam(o) {
   const { m, entries } = unpack(o.file, o.password);
+  fail(!m.version || m.version === 2, "Incompatible package version.");
+  checkedParent(path.join(o.project, "result"));
   const target = fs.realpathSync(o.project);
+  const ids = m.sessions.map((s) => (o.returnCopy ? randomUUID() : s.id));
+  if (m.project) restoreProject(m.project, o.file + ".project", target);
+
   fail(
     fs.statSync(target).isDirectory() && target.length <= 200,
     "Choose a local project path up to 200 characters.",
@@ -415,21 +500,7 @@ export function importTeam(o) {
       .filter((p) => same(p.workspace_root, target));
     fail(projects.length === 1, "Add the destination folder as a new T3 project first.");
     const project = projects[0];
-    fail(
-      !db.prepare("SELECT 1 FROM " + prefix + "threads WHERE project_id=?").get(project.project_id),
-      "Use a new empty T3 project. Existing threads are protected.",
-    );
-    for (const s of m.sessions)
-      fail(
-        !db
-          .prepare(
-            "SELECT 1 FROM " +
-              prefix +
-              "provider_threads WHERE json_extract(payload_json,'$.nativeThreadRef.nativeId')=?",
-          )
-          .get(s.id),
-        "Native session is already bound in T3.",
-      );
+    assertEmpty(db, project.project_id, ids);
     return project;
   });
   const list = candidates(o),
@@ -441,41 +512,104 @@ export function importTeam(o) {
     projectId: dest.project_id,
     sessions: [],
   };
-  const plans = m.sessions.map((s) => {
-    fail(!matches(list, s.driver, s.id).length, "Existing session protected. No overwrite.");
+  const source = m.request.root;
+  const plans = m.sessions.map((s, i) => {
+    const id = ids[i],
+      profile = receipt.request.snapshot.profiles[i];
+    profile.notes = moved(profile.notes, source, dest.workspace_root);
+    fail(!matches(list, s.driver, id).length, "Existing session protected. No overwrite.");
     const file =
       s.driver === "claudeAgent"
-        ? path.join(o.claude, "projects", target.replace(/[^a-z0-9]/gi, "-"), s.id + ".jsonl")
+        ? path.join(o.claude, "projects", target.replace(/[^a-z0-9]/gi, "-"), id + ".jsonl")
         : path.join(
             o.codex,
             "sessions",
             ...now.slice(0, 10).split("-"),
-            "rollout-" + now.replaceAll(":", "-") + "-" + s.id + ".jsonl",
+            "rollout-" + now.replaceAll(":", "-") + "-" + id + ".jsonl",
           );
     checkedParent(file);
-    const bytes = () => transcript(entries[s.native](), s, m.request.root, dest.workspace_root);
-    bytes();
+    const bytes = () => transcript(entries[s.native](), s, m.request.root, dest.workspace_root, id);
+    const rewritten = bytes();
+    transcript(rewritten, { driver: s.driver, id }, dest.workspace_root, dest.workspace_root);
+    const original = entries[s.native]().toString("utf8"),
+      updated = rewritten.toString("utf8");
+    const messages = (data) => {
+      const h = createHash("sha256");
+      for (const line of data.split("\n")) {
+        if (!line.trim()) continue;
+        const r = JSON.parse(line);
+        if (r.message || r.type === "response_item")
+          h.update(JSON.stringify(r.message ?? r.payload) + "\n");
+      }
+      return h.digest("hex");
+    };
+    fail(messages(original) === messages(updated), "Conversation content changed.");
+
     entries[s.archive]();
-    receipt.sessions.push({ driver: s.driver, id: s.id, model: s.model, count: s.count });
+    receipt.sessions.push({
+      driver: s.driver,
+      id,
+      originalId: s.id,
+      verified: true,
+      originalPathMentions:
+        source === target ? 0 : updated.split(JSON.stringify(source).slice(1, -1)).length - 1,
+      model: s.model,
+      count: s.count,
+    });
     return { file, bytes };
   });
-  for (const s of m.sessions) {
+  for (const [i, s] of m.sessions.entries()) {
     if (s.note === undefined) continue;
     fail(o.notes, "Select a destination for Captain notes.");
-    const file = notePath(o.notes, "import:" + s.driver + ":" + s.id);
+    const file = notePath(o.notes, "import:" + s.driver + ":" + ids[i]);
     checkedParent(file);
     fail(!fs.existsSync(file), "Destination Captain notes already exist.");
-    plans.push({ file, bytes: entries[s.note] });
+    plans.push({
+      file,
+      bytes: () =>
+        Buffer.from(moved(entries[s.note]().toString("utf8"), source, dest.workspace_root)),
+    });
   }
   for (const get of entries) get();
+  checkedParent(o.receipt);
   fail(!fs.existsSync(o.receipt), "Choose a new receipt filename.");
   if (o.apply)
     transaction((created) => {
+      if (m.project) restoreProject(m.project, o.file + ".project", target, created);
+      dbRead(o.db, (db) => assertEmpty(db, dest.project_id, ids));
       for (const plan of plans) {
         fs.mkdirSync(path.dirname(plan.file), { recursive: true, mode: 0o700 });
         writeNew(plan.file, plan.bytes(), created);
       }
       writeNew(o.receipt, Buffer.from(JSON.stringify(receipt)), created);
+      if (o.onStage) {
+        const records = created.map((f) => [f, digestFile(f)]);
+        o.onStage({
+          receipt,
+          undo() {
+            dbRead(o.db, (db) => assertEmpty(db, dest.project_id, ids));
+            for (const [file, hash] of records) {
+              checkedParent(file);
+              fail(digestFile(file) === hash, "File changed. Undo refused.");
+            }
+            for (const [file] of records.slice().reverse()) {
+              fs.unlinkSync(file);
+            }
+            if (m.project)
+              for (const [file] of records) {
+                const rel = path.relative(target, file);
+                if (rel.startsWith("..") || path.isAbsolute(rel)) continue;
+                for (let d = path.dirname(file); d !== target; d = path.dirname(d)) {
+                  try {
+                    fs.rmdirSync(d);
+                  } catch {
+                    break;
+                  }
+                }
+              }
+          },
+        });
+      }
     });
   return report(m);
 }
@@ -511,7 +645,8 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.a
       codex: process.env.CODEX_HOME || path.join(os.homedir(), ".codex"),
     };
     let out;
-    if (args.action === "export") {
+    if (args.action === "export" || args.action === "check") {
+      opts.checkOnly = args.action === "check";
       opts.request = JSON.parse(read(args.selection, 3 * MB));
       out = exportTeam(opts);
     } else if (args.action === "history") out = extractHistory(opts);

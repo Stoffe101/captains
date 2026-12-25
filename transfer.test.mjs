@@ -270,3 +270,92 @@ test("private Captain notes follow the new ID and never overwrite an existing no
     "remember this",
   );
 });
+test("return copy preserves occupied native IDs, rewrites operative paths and checks both histories", (t) => {
+  const { a, b, paths, ids } = fixture(t);
+  fs.cpSync(a.claude, b.claude, { recursive: true });
+  fs.cpSync(a.codex, b.codex, { recursive: true });
+  a.request.snapshot.profiles[0].notes = a.project + "/Assets and " + a.project + "Old";
+  exportTeam(a);
+  const originals = paths.map((p) => fs.readFileSync(p));
+  let stage;
+  importTeam({ ...b, apply: true, returnCopy: true, onStage: (v) => (stage = v) });
+  const { sessions, request } = stage.receipt;
+  assert.equal(request.snapshot.profiles[0].notes, b.project + "/Assets and " + a.project + "Old");
+  for (const [i, s] of sessions.entries()) {
+    assert.ok(s.verified && s.id !== ids[i] && s.originalId === ids[i]);
+    const home = i ? b.codex : b.claude;
+    const all = fs.readdirSync(home, { recursive: true });
+    const file = (id) =>
+      fs.readFileSync(
+        join(
+          home,
+          all.find((p) => p.endsWith(id + ".jsonl")),
+        ),
+      );
+    assert.deepEqual(file(ids[i]), originals[i]);
+    assert.ok(file(s.id).toString().includes("PRIVATEassistant"));
+  }
+  stage.undo();
+  assert.ok(!fs.existsSync(b.receipt));
+});
+test("working tree preflight, large and empty assets, exclusions, byte integrity and safe undo", (t) => {
+  const { a, b } = fixture(t);
+  a.includeProject = true;
+  for (const d of ["Library", "Assets", "Assets/Build", ".git"]) fs.mkdirSync(join(a.project, d));
+  for (const name of [
+    "Library/generated",
+    ".git/config",
+    ".env",
+    "secret.key",
+    "Assets/a.meta",
+    "Assets/Build/texture",
+  ])
+    fs.writeFileSync(join(a.project, name), name);
+  fs.writeFileSync(join(a.project, "Assets/img"), Buffer.alloc(5000000, 53));
+  fs.writeFileSync(join(a.project, "empty"), "");
+  const pre = exportTeam({ ...a, checkOnly: true });
+  assert.equal(pre.project.files, 4);
+  assert.equal(pre.project.omitted, 4);
+  assert.ok(!fs.existsSync(a.file));
+  exportTeam(a);
+  importTeam(b);
+  assert.deepEqual(fs.readdirSync(b.project), []);
+  let stage;
+  importTeam({ ...b, apply: true, onStage: (v) => (stage = v) });
+  for (const name of ["Assets/a.meta", "Assets/img", "Assets/Build/texture", "empty"])
+    assert.deepEqual(
+      fs.readFileSync(join(b.project, name)),
+      fs.readFileSync(join(a.project, name)),
+    );
+  assert.deepEqual(fs.readdirSync(b.project).sort(), ["Assets", "empty"]);
+  fs.writeFileSync(join(b.project, "empty"), "user work");
+  assert.throws(() => stage.undo(), /changed/);
+  assert.ok(fs.existsSync(b.receipt));
+  fs.writeFileSync(join(b.project, "empty"), "");
+  stage.undo();
+  assert.deepEqual(fs.readdirSync(b.project), []);
+});
+test("project corruption, occupied directories, partial writes and late T3 use are protected", (t) => {
+  const { a, b } = fixture(t);
+  fs.mkdirSync(join(a.project, "Assets"));
+  fs.writeFileSync(join(a.project, "Assets/test"), "game");
+  exportTeam({ ...a, includeProject: true });
+  const orig = fs.readFileSync(a.file + ".project");
+  fs.writeFileSync(a.file + ".project", orig.subarray(0, -1));
+  assert.throws(() => importTeam({ ...b, apply: true }));
+  assert.deepEqual(fs.readdirSync(b.project), []);
+  fs.writeFileSync(a.file + ".project", orig);
+  fs.writeFileSync(join(b.project, "real"), "never touch");
+  assert.throws(() => importTeam({ ...b, apply: true }), /empty/);
+  assert.equal(fs.readFileSync(join(b.project, "real"), "utf8"), "never touch");
+  fs.unlinkSync(join(b.project, "real"));
+  assert.throws(() =>
+    importTeam({ ...b, apply: true, receipt: join(b.project, "missing", "test") }),
+  );
+  assert.deepEqual(fs.readdirSync(b.project), []);
+  let stage;
+  importTeam({ ...b, apply: true, onStage: (v) => (stage = v) });
+  exec(b.db, "INSERT INTO " + schema + "threads VALUES ('real','b','{}',NULL,NULL,NULL)");
+  assert.throws(() => stage.undo(), /protected/);
+  assert.ok(fs.existsSync(b.receipt));
+});
