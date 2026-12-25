@@ -1,5 +1,7 @@
 # Captains
 
+[Captain Transfer and interactive layouts · preview guide](TRANSFER.md)
+
 Permanent agents that live at the top of your T3 Code sidebar. Each one has a job, a face, and its own crew of threads.
 
 ![T3 Code with six pixel captains at the top of the sidebar and a dithered planet behind the composer](media/window.webp)

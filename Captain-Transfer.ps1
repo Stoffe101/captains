@@ -65,4 +65,3 @@ try {
     Write-Host 'Verified encrypted package. Copy only the .captains file privately. Keep the passphrase separately.'
   }
 } finally {$r.Clear()}
-
